@@ -1,0 +1,7 @@
+requests
+beautifulsoup4
+pandas
+yfinance
+openai
+cloudscraper
+python-telegram-bot
