@@ -38,12 +38,26 @@ processed_events = set()
 # ==========================================
 def get_gold_technical_levels(bias="NEUTRAL"):
     gold = yf.Ticker("GC=F")
-    df = gold.history(period="5d", interval="1d")
-    current_price = gold.history(period="1m")['Close'].iloc[-1]
     
-    high = df['High'].iloc[-2]
-    low = df['Low'].iloc[-2]
-    close = df['Close'].iloc[-2]
+    # 1. Λήψη ημερήσιων δεδομένων για Pivots
+    df = gold.history(period="5d", interval="1d")
+    
+    # 2. Λήψη τρέχουσας τιμής με ασφαλή τρόπο
+    df_1m = gold.history(period="1d", interval="1m")
+    
+    if not df_1m.empty:
+        current_price = df_1m['Close'].iloc[-1]
+    elif not df.empty:
+        current_price = df['Close'].iloc[-1]
+    else:
+        current_price = 2650.0  # Fallback τιμή σε περίπτωση προσωρινού API timeout
+
+    if len(df) >= 2:
+        high = df['High'].iloc[-2]
+        low = df['Low'].iloc[-2]
+        close = df['Close'].iloc[-2]
+    else:
+        high, low, close = current_price, current_price, current_price
     
     pivot = (high + low + close) / 3
     r1 = (2 * pivot) - low
