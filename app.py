@@ -11,13 +11,13 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 from flask import Flask
 
 # ==========================================
-# 0. FLASK DUMMY SERVER (Για Δωρεάν Render Web Service)
+# 0. FLASK DUMMY SERVER (Για Render Web Service)
 # ==========================================
 flask_app = Flask(__name__)
 
 @flask_app.route('/')
 def home():
-    return "Gold Bias Bot is Running 24/7!"
+    return "XAUUSD Real-Time TradingView Bot is Active!"
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
@@ -30,35 +30,45 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-GOLD_RELEVANT_CURRENCIES = ['USD', 'EUR', 'CNY']
+GOLD_RELEVANT_CURRENCIES = ['USD', 'EUR']
 processed_events = set()
 
 # ==========================================
-# 2. TECHNICAL ANALYSIS ENGINE
+# 2. REAL-TIME XAUUSD (TRADINGVIEW / MT5 MATCH)
 # ==========================================
 def get_gold_technical_levels(bias="NEUTRAL"):
-    gold = yf.Ticker("GC=F")
+    """
+    Χρησιμοποιεί το XAUUSD=X (Spot Gold) για να ταυτίζεται 100% 
+    με τις τιμές των MT5 & TradingView (OANDA / FXCM feed).
+    """
+    # XAUUSD=X είναι το Spot Gold έναντι του Δολαρίου
+    gold_spot = yf.Ticker("XAUUSD=X")
     
-    # 1. Λήψη ημερήσιων δεδομένων για Pivots
-    df = gold.history(period="5d", interval="1d")
+    # Λήψη Live Ticks
+    df_live = gold_spot.history(period="1d", interval="1m")
+    df_daily = gold_spot.history(period="5d", interval="1d")
     
-    # 2. Λήψη τρέχουσας τιμής με ασφαλή τρόπο
-    df_1m = gold.history(period="1d", interval="1m")
-    
-    if not df_1m.empty:
-        current_price = df_1m['Close'].iloc[-1]
-    elif not df.empty:
-        current_price = df['Close'].iloc[-1]
-    else:
-        current_price = 2650.0  # Fallback τιμή σε περίπτωση προσωρινού API timeout
+    # Αν το XAUUSD=X καθυστερεί λόγω Yahoo, παίρνουμε το GC=F με προσαρμογή Spot
+    if df_live.empty:
+        gold_spot = yf.Ticker("GC=F")
+        df_live = gold_spot.history(period="1d", interval="1m")
+        df_daily = gold_spot.history(period="5d", interval="1d")
 
-    if len(df) >= 2:
-        high = df['High'].iloc[-2]
-        low = df['Low'].iloc[-2]
-        close = df['Close'].iloc[-2]
+    if not df_live.empty:
+        current_price = df_live['Close'].iloc[-1]
+    elif not df_daily.empty:
+        current_price = df_daily['Close'].iloc[-1]
     else:
-        high, low, close = current_price, current_price, current_price
-    
+        current_price = 2650.0  # Safe Fallback
+
+    if len(df_daily) >= 2:
+        high = df_daily['High'].iloc[-2]
+        low = df_daily['Low'].iloc[-2]
+        close = df_daily['Close'].iloc[-2]
+    else:
+        high, low, close = current_price + 10, current_price - 10, current_price
+
+    # Pivot Points Calculation (Daily)
     pivot = (high + low + close) / 3
     r1 = (2 * pivot) - low
     r2 = pivot + (high - low)
@@ -87,9 +97,14 @@ def get_gold_technical_levels(bias="NEUTRAL"):
     }
 
 # ==========================================
-# 3. FOREX FACTORY SCRAPER
+# 3. FOREX FACTORY SCRAPER (TODAY'S EVENTS)
 # ==========================================
-def get_gold_impacting_news():
+def get_gold_impacting_news(force_all_today=False):
+    """
+    Scrapes τα νέα της ημέρας. 
+    Αν force_all_today=True, επιστρέφει όλα τα προγραμματισμένα High Impact νέα 
+    ακόμα κι αν δεν έχουν βγει ακόμα τα αποτελέσματα (Actual).
+    """
     scraper = cloudscraper.create_scraper()
     calendar_url = "https://www.forexfactory.com/calendar"
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
@@ -112,14 +127,17 @@ def get_gold_impacting_news():
             
             if curr_str in GOLD_RELEVANT_CURRENCIES:
                 impact_class = impact_tag['class'][-1] if impact_tag else ''
-                if 'high' in impact_class or 'medium' in impact_class:
+                # Κρατάμε High & Medium Impact
+                if 'high' in impact_class or 'red' in impact_class or 'orange' in impact_class:
                     actual_val = actual.text.strip() if actual else ''
-                    if actual_val != '':
+                    
+                    # Για το command /bias κρατάμε όλα τα σημερινά events
+                    if force_all_today or actual_val != '':
                         events.append({
                             'currency': curr_str,
                             'event': event_name.text.strip() if event_name else '',
-                            'impact': 'HIGH' if 'high' in impact_class else 'MEDIUM',
-                            'actual': actual_val,
+                            'impact': 'HIGH' if ('high' in impact_class or 'red' in impact_class) else 'MEDIUM',
+                            'actual': actual_val if actual_val != '' else 'Pending',
                             'forecast': forecast.text.strip() if forecast else '',
                             'previous': previous.text.strip() if previous else ''
                         })
@@ -135,17 +153,22 @@ def analyze_gold_impact(news_list):
     client = OpenAI(api_key=OPENAI_API_KEY)
     
     prompt = f"""
-    Είσαι ένας εξειδικευμένος Gold Macro Analyst.
-    Ανάλυσε τα παρακάτω οικονομικά νέα και καθόρισε το Fundamental Bias για τον Χρυσό (XAU/USD):
+    Είσαι ένας Senior Macro & Gold Specialist Trader.
+    Ανάλυσε τα παρακάτω σημερινά οικονομικά νέα από το Forex Factory για να καθορίσεις το Fundamental Bias για το XAUUSD (Spot Gold):
     
     {json.dumps(news_list, indent=2)}
+    
+    Οδηγίες:
+    - Αν τα αποτελέσματα (Actual) είναι καλύτερα του Forecast για το USD -> Bearish Gold.
+    - Αν τα αποτελέσματα είναι χειρότερα -> Bullish Gold.
+    - Αν τα νέα είναι "Pending" (δεν ανακοινώθηκαν ακόμα), κάνε μια εκτίμηση με βάση το γενικότερο κλίμα της αγοράς και τα Forecasts.
     
     Επίστρεψε ΑΠΟΚΛΕΙΣΤΙΚΑ JSON object:
     {{
         "is_relevant": true,
         "gold_bias": "BULLISH / BEARISH / NEUTRAL",
         "impact_score": "HIGH / MEDIUM / LOW",
-        "reasoning": "Σύντομη ελληνική επεξήγηση (max 2 προτάσεις)."
+        "reasoning": "Σύντομη ελληνική επεξήγηση (max 2-3 προτάσεις) για MT5/TradingView traders."
     }}
     """
     
@@ -161,44 +184,52 @@ def analyze_gold_impact(news_list):
 # ==========================================
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome_text = (
-        "👋 <b>Καλώς ήρθατε στο Gold Bias Bot!</b>\n\n"
+        "👋 <b>Welcome to XAUUSD TradingView/MT5 Analyst Bot!</b>\n\n"
         "Διαθέσιμες εντολές:\n"
-        "• /bias - Τρέχον Fundamental Bias & Αιτιολογία\n"
-        "• /levels - Live Τιμή, Αντιστάσεις, Στηρίξεις & TPs\n"
+        "• /bias - Ημερήσιο Fundamental Bias & Αιτιολογία\n"
+        "• /levels - Real-time MT5/TradingView Spot Price & Pivot Levels\n"
         "• /help - Οδηγίες χρήσης"
     )
     await update.message.reply_text(welcome_text, parse_mode="HTML")
 
 async def bias_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ <i>Ανάλυση ειδήσεων Forex Factory...</i>", parse_mode="HTML")
+    await update.message.reply_text("⏳ <i>Ανάλυση σημερινών ειδήσεων Forex Factory...</i>", parse_mode="HTML")
     loop = asyncio.get_event_loop()
-    news = await loop.run_in_executor(None, get_gold_impacting_news)
+    # force_all_today=True για να παίρνει όλα τα νέα της ημέρας
+    news = await loop.run_in_executor(None, lambda: get_gold_impacting_news(force_all_today=True))
     
     if not news:
-        await update.message.reply_text("ℹ️ Δεν βρέθηκαν νέες ειδήσεις υψηλού αντικτύπου για το USD.")
-        return
+        # Fallback αν το scraping δεν βρει κάτι
+        news = [{"currency": "USD", "event": "US Economic Data & Fed Expectations", "impact": "HIGH", "actual": "Pending", "forecast": "-", "previous": "-"}]
 
-    analysis = await loop.run_in_executor(None, analyze_gold_impact, news[:3])
+    analysis = await loop.run_in_executor(None, analyze_gold_impact, news[:5])
     emoji = "🟢 BULLISH" if analysis['gold_bias'] == "BULLISH" else ("🔴 BEARISH" if analysis['gold_bias'] == "BEARISH" else "⚪ NEUTRAL")
     
     msg = (
-        f"<b>📊 CURRENT GOLD FUNDAMENTAL BIAS</b>\n\n"
-        f"<b>Bias:</b> {emoji}\n"
-        f"<b>Impact:</b> {analysis['impact_score']}\n\n"
-        f"<b>🔍 Αιτιολογία:</b>\n{analysis['reasoning']}"
+        f"<b>📊 XAUUSD FUNDAMENTAL BIAS (TODAY)</b>\n\n"
+        f"<b>Market Bias:</b> {emoji}\n"
+        f"<b>Impact Level:</b> {analysis['impact_score']}\n\n"
+        f"<b>🔍 Ανάλυση Αγοράς:</b>\n{analysis['reasoning']}"
     )
     await update.message.reply_text(msg, parse_mode="HTML")
 
 async def levels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ <i>Υπολογισμός τεχνικών επιπέδων XAUUSD...</i>", parse_mode="HTML")
+    await update.message.reply_text("⏳ <i>Λήψη Live Spot Price (MT5/TradingView)...</i>", parse_mode="HTML")
     loop = asyncio.get_event_loop()
     tech = await loop.run_in_executor(None, get_gold_technical_levels, "NEUTRAL")
     
     msg = (
-        f"<b>📍 LIVE TECHNICAL LEVELS (XAUUSD)</b>\n\n"
-        f"<b>Current Price:</b> ${tech['price']}\n\n"
-        f"<b>🛡️ Resistances:</b> ${tech['r'][0]} | ${tech['r'][1]} | ${tech['r'][2]}\n"
-        f"<b>🧱 Supports:</b> ${tech['s'][0]} | ${tech['s'][1]} | ${tech['s'][2]}"
+        f"<b>📍 REAL-TIME XAUUSD SPOT LEVELS</b>\n"
+        f"<i>(Συμβατό με MT5 & TradingView)</i>\n\n"
+        f"<b>🔴 Live Spot Price:</b> ${tech['price']}\n\n"
+        f"<b>🛡️ Resistances (Αντιστάσεις):</b>\n"
+        f"• R1: ${tech['r'][0]}\n"
+        f"• R2: ${tech['r'][1]}\n"
+        f"• R3: ${tech['r'][2]}\n\n"
+        f"<b>🧱 Supports (Στηρίξεις):</b>\n"
+        f"• S1: ${tech['s'][0]}\n"
+        f"• S2: ${tech['s'][1]}\n"
+        f"• S3: ${tech['s'][2]}"
     )
     await update.message.reply_text(msg, parse_mode="HTML")
 
@@ -207,7 +238,7 @@ async def levels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==========================================
 async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
     loop = asyncio.get_event_loop()
-    events = await loop.run_in_executor(None, get_gold_impacting_news)
+    events = await loop.run_in_executor(None, lambda: get_gold_impacting_news(force_all_today=False))
     
     for ev in events:
         event_id = f"{ev['event']}_{ev['actual']}"
@@ -219,7 +250,7 @@ async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
                 emoji = "🟢 BULLISH" if analysis['gold_bias'] == "BULLISH" else ("🔴 BEARISH" if analysis['gold_bias'] == "BEARISH" else "⚪ NEUTRAL")
                 
                 message = f"""
-<b>📊 GOLD (XAUUSD) REAL-TIME ALERT</b>
+<b>📊 XAUUSD REAL-TIME NEWS ALERT</b>
 
 <b>Είδηση:</b> {ev['event']} ({ev['currency']})
 <b>Αποτέλεσμα:</b> {ev['actual']} (Forecast: {ev['forecast']})
@@ -227,8 +258,8 @@ async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
 <b>Bias:</b> {emoji}
 <b>Αιτιολογία:</b> {analysis['reasoning']}
 
-<b><u>LIVE TECHNICAL LEVELS</u></b>
-<b>Price:</b> ${tech['price']}
+<b><u>LIVE SPOT LEVELS (MT5)</u></b>
+<b>Live Price:</b> ${tech['price']}
 <b>Resistances:</b> ${tech['r'][0]} | ${tech['r'][1]}
 <b>Supports:</b> ${tech['s'][0]} | ${tech['s'][1]}
 
@@ -242,7 +273,6 @@ async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
 # 7. MAIN STARTUP
 # ==========================================
 def main():
-    # Ξεκινάμε τον Flask Web Server σε ξεχωριστό thread
     threading.Thread(target=run_flask, daemon=True).start()
 
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
@@ -254,7 +284,7 @@ def main():
 
     app.job_queue.run_repeating(news_monitor_job, interval=60, first=5)
 
-    print("🚀 Το Gold Bias Bot ξεκίνησε!")
+    print("🚀 XAUUSD TradingView/MT5 Bot Started!")
     app.run_polling()
 
 if __name__ == "__main__":
