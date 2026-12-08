@@ -1,15 +1,30 @@
 import os
 import json
 import asyncio
+import threading
 import cloudscraper
 import yfinance as yf
 from bs4 import BeautifulSoup
 from openai import OpenAI
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
+from flask import Flask
 
 # ==========================================
-# 1. LOAD CONFIGURATION (ENVIRONMENT VARIABLES)
+# 0. FLASK DUMMY SERVER (Για Δωρεάν Render Web Service)
+# ==========================================
+flask_app = Flask(__name__)
+
+@flask_app.route('/')
+def home():
+    return "Gold Bias Bot is Running 24/7!"
+
+def run_flask():
+    port = int(os.environ.get("PORT", 10000))
+    flask_app.run(host='0.0.0.0', port=port)
+
+# ==========================================
+# 1. LOAD CONFIGURATION
 # ==========================================
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -22,7 +37,6 @@ processed_events = set()
 # 2. TECHNICAL ANALYSIS ENGINE
 # ==========================================
 def get_gold_technical_levels(bias="NEUTRAL"):
-    """ Υπολογίζει Live Τιμή, Pivots, Supports, Resistances & Take Profits. """
     gold = yf.Ticker("GC=F")
     df = gold.history(period="5d", interval="1d")
     current_price = gold.history(period="1m")['Close'].iloc[-1]
@@ -62,7 +76,6 @@ def get_gold_technical_levels(bias="NEUTRAL"):
 # 3. FOREX FACTORY SCRAPER
 # ==========================================
 def get_gold_impacting_news():
-    """ Ανακτά πρόσφατες ειδήσεις υψηλού αντίκτυπου για το USD. """
     scraper = cloudscraper.create_scraper()
     calendar_url = "https://www.forexfactory.com/calendar"
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
@@ -102,10 +115,9 @@ def get_gold_impacting_news():
     return events
 
 # ==========================================
-# 4. AI FUNDAMENTAL ANALYZER (GPT-4o)
+# 4. AI FUNDAMENTAL ANALYZER
 # ==========================================
 def analyze_gold_impact(news_list):
-    """ Αναλύει την επίδραση των ειδήσεων στον Χρυσό μέσω OpenAI API. """
     client = OpenAI(api_key=OPENAI_API_KEY)
     
     prompt = f"""
@@ -216,6 +228,9 @@ async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
 # 7. MAIN STARTUP
 # ==========================================
 def main():
+    # Ξεκινάμε τον Flask Web Server σε ξεχωριστό thread
+    threading.Thread(target=run_flask, daemon=True).start()
+
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
     app.add_handler(CommandHandler("start", start_command))
@@ -225,7 +240,7 @@ def main():
 
     app.job_queue.run_repeating(news_monitor_job, interval=60, first=5)
 
-    print("🚀 Το Gold Bias Bot ξεκίνησε! Στείλτε /start στο Telegram.")
+    print("🚀 Το Gold Bias Bot ξεκίνησε!")
     app.run_polling()
 
 if __name__ == "__main__":
