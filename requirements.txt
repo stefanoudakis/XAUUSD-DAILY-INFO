@@ -5,3 +5,4 @@ yfinance
 openai
 cloudscraper
 python-telegram-bot
+flask
