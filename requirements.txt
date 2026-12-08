@@ -4,5 +4,5 @@ pandas
 yfinance
 openai
 cloudscraper
-python-telegram-bot
+python-telegram-bot[job-queue]
 flask
