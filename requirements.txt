@@ -1,8 +1,6 @@
 requests
-beautifulsoup4
-pandas
 yfinance
-openai
-cloudscraper
-python-telegram-bot[job-queue]
+pandas
+numpy
+pytz
 flask
