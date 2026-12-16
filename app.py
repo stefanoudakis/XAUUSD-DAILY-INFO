@@ -1,412 +1,285 @@
 import os
-import json
-import asyncio
+import time
 import threading
+from datetime import datetime, timedelta
+import pytz
 import requests
-import cloudscraper
-from bs4 import BeautifulSoup
-from openai import OpenAI
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+import yfinance as yf
+import pandas as pd
+import numpy as np
 from flask import Flask
 
 # ==========================================
-# 0. FLASK DUMMY SERVER (Για Render Web Service)
+# 1. ΡΥΘΜΙΣΕΙΣ & ENVIRONMENT VARIABLES
 # ==========================================
-flask_app = Flask(__name__)
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "ΒΑΛΕ_ΤΟ_TOKEN_ΣΟΥ")
+CHAT_ID = os.getenv("CHAT_ID", "ΒΑΛΕ_ΤΟ_CHAT_ID_ΣΟΥ")
 
-@flask_app.route('/')
-def home():
-    return "XAUUSD Institutional Deep Fundamental Engine Active!"
+# FTMO Account State
+CURRENT_BALANCE = 97000.0
+TARGET_BREAKEVEN = 100000.0
+MAX_SL_PIPS = 50.0  # 50 pips = $5.00 κίνηση στον χρυσό
+MIN_SL_PIPS = 35.0  # Ελάχιστο SL για αποφυγή θορύβου
 
-def run_flask():
-    port = int(os.environ.get("PORT", 10000))
-    flask_app.run(host='0.0.0.0', port=port)
+ATHENS_TZ = pytz.timezone("Europe/Athens")
+FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
-# ==========================================
-# 1. LOAD CONFIGURATION
-# ==========================================
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-
-GOLD_RELEVANT_CURRENCIES = ['USD', 'EUR', 'GBP', 'JPY', 'CNY']
-processed_events = set()
+app = Flask(__name__)
 
 # ==========================================
-# 2. MULTI-ASSET INTERMARKET & REAL-TIME XAUUSD DATA
+# 2. TELEGRAM HELPER
 # ==========================================
-def get_intermarket_data():
-    """
-    Αντλεί Real-Time Spot Gold (XAUUSD) + Intermarket Drivers (DXY, US10Y, VIX)
-    απευθείας από το TradingView Scanner API & Trading Economics.
-    """
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-    market_data = {
-        "xau_price": 0.0,
-        "xau_high": 0.0,
-        "xau_low": 0.0,
-        "xau_open": 0.0,
-        "xau_change_pct": 0.0,
-        "dxy_price": "N/A",
-        "dxy_change_pct": "N/A",
-        "us10y_yield": "N/A",
-        "us10y_change_pct": "N/A"
+def send_telegram_message(text):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": CHAT_ID,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
     }
-
-    # 1. TradingView Multi-Ticker Scan
     try:
-        url = "https://scanner.tradingview.com/global/scan"
-        payload = {
-            "symbols": {
-                "tickers": [
-                    "OANDA:XAUUSD",
-                    "TVC:DXY",
-                    "TVC:US10Y"
-                ]
-            },
-            "columns": ["close", "high", "low", "open", "change"]
-        }
-        res = requests.post(url, json=payload, headers=headers, timeout=6)
-        if res.status_code == 200:
-            data = res.json().get('data', [])
-            for item in data:
-                symbol = item.get('s')
-                vals = item.get('d', [])
-                if symbol == "OANDA:XAUUSD" and vals[0]:
-                    market_data["xau_price"] = round(float(vals[0]), 2)
-                    market_data["xau_high"] = round(float(vals[1]), 2) if vals[1] else market_data["xau_price"]
-                    market_data["xau_low"] = round(float(vals[2]), 2) if vals[2] else market_data["xau_price"]
-                    market_data["xau_open"] = round(float(vals[3]), 2) if vals[3] else market_data["xau_price"]
-                    market_data["xau_change_pct"] = round(float(vals[4]), 2) if vals[4] else 0.0
-                elif symbol == "TVC:DXY" and vals[0]:
-                    market_data["dxy_price"] = round(float(vals[0]), 3)
-                    market_data["dxy_change_pct"] = f"{round(float(vals[4]), 2)}%" if vals[4] else "0%"
-                elif symbol == "TVC:US10Y" and vals[0]:
-                    market_data["us10y_yield"] = f"{round(float(vals[0]), 3)}%"
-                    market_data["us10y_change_pct"] = f"{round(float(vals[4]), 2)}%" if vals[4] else "0%"
+        requests.post(url, json=payload, timeout=10)
     except Exception as e:
-        print(f"TradingView Intermarket Error: {e}")
+        print(f"Telegram Error: {e}")
 
-    # 2. Fallback μέσω Trading Economics αν το XAUUSD δεν φορτώθηκε
-    if market_data["xau_price"] == 0.0:
+# ==========================================
+# 3. FTMO NEWS & SESSION FILTERS
+# ==========================================
+def is_valid_session():
+    """Επιτρέπει trades ΜΟΝΟ σε London Open (09:00-11:30) & NY Open (15:00-18:00) ώρα Ελλάδος."""
+    now = datetime.now(ATHENS_TZ)
+    if now.weekday() >= 5:  # Σαββατοκύριακο
+        return False, "Weekend"
+    
+    t = now.time()
+    london_start = datetime.strptime("09:00", "%H:%M").time()
+    london_end = datetime.strptime("11:30", "%H:%M").time()
+    ny_start = datetime.strptime("15:00", "%H:%M").time()
+    ny_end = datetime.strptime("18:00", "%H:%M").time()
+
+    if london_start <= t <= london_end:
+        return True, "London Open (High Momentum)"
+    if ny_start <= t <= ny_end:
+        return True, "New York Open (High Momentum)"
+    return False, "Off-Session"
+
+def check_high_impact_usd_news():
+    """Ελέγχει το Forex Factory για High-Impact USD νέα ±15 λεπτά (FTMO Rule & Compression)."""
+    try:
+        res = requests.get(FF_CALENDAR_URL, timeout=10)
+        events = res.json()
+        now_utc = datetime.now(pytz.utc)
+
+        for event in events:
+            if event.get("country") == "USD" and event.get("impact") == "High":
+                event_time = datetime.fromisoformat(event["date"]).astimezone(pytz.utc)
+                diff_minutes = (event_time - now_utc).total_seconds() / 60.0
+                if -15 <= diff_minutes <= 15:
+                    return True, event.get("title", "USD High Impact News"), round(diff_minutes)
+        return False, None, None
+    except Exception as e:
+        print(f"News Fetch Error: {e}")
+        return False, None, None
+
+# ==========================================
+# 4. ΔΕΔΟΜΕΝΑ ΧΡΥΣΟΥ & SNIPE ACADEMY LOGIC
+# ==========================================
+def get_gold_data():
+    """Λαμβάνει δεδομένα 15m για XAUUSD (GC=F ή XAUUSD=X μέσω yfinance)."""
+    df = yf.download("GC=F", period="5d", interval="15m", progress=False)
+    if df.empty:
+        df = yf.download("XAUUSD=X", period="5d", interval="15m", progress=False)
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df.dropna(inplace=True)
+    return df
+
+def calculate_lot_size(balance, sl_pips):
+    """0.5% ρίσκο μέχρι τα $100k, 1.0% πάνω από τα $100k."""
+    risk_pct = 0.005 if balance < TARGET_BREAKEVEN else 0.01
+    risk_usd = balance * risk_pct
+    # Στον χρυσό (XAUUSD): 1.00 lot = $10 ανά pip (0.10 κίνηση τιμής)
+    lot_size = risk_usd / (sl_pips * 10.0)
+    return round(lot_size, 2), round(risk_usd, 2), risk_pct * 100
+
+def detect_a_plus_setup(df):
+    """
+    Αναζητά A+ Setup βάσει Snipe Academy:
+    1. Fresh Supply/Demand Zone (Indecision candle -> Strong Momentum candle)
+    2. Unmitigated (η τιμή δεν έχει ξαναπατήσει τη ζώνη)
+    3. Liquidity Sweep / Fakeout + Confirmation Candle (Engulfing / Pinbar) στο Retest
+    """
+    if len(df) < 40:
+        return None
+
+    df["body"] = abs(df["Close"] - df["Open"])
+    df["range"] = df["High"] - df["Low"]
+    df["avg_body"] = df["body"].rolling(20).mean()
+
+    current = df.iloc[-2]  # Τελευταίο κλεισμένο κερί επιβεβαίωσης
+    prev = df.iloc[-3]     # Προηγούμενο κερί (retest)
+
+    # Σάρωση των τελευταίων 30 κεριών για Fresh S&D Zone
+    for i in range(len(df) - 25, len(df) - 5):
+        indecision = df.iloc[i]
+        impulse = df.iloc[i + 1]
+
+        # Κριτήριο 1: Indecision candle (μικρό σώμα < 40% του range)
+        if indecision["range"] == 0 or (indecision["body"] / indecision["range"]) > 0.40:
+            continue
+
+        # Κριτήριο 2: Strong Momentum candle (> 1.8x του μέσου όρου)
+        if impulse["body"] < (impulse["avg_body"] * 1.8):
+            continue
+
+        # --- BULLISH DEMAND ZONE (BUY) ---
+        if impulse["Close"] > impulse["Open"]:
+            zone_top = max(indecision["Open"], indecision["Close"])
+            zone_bottom = indecision["Low"]
+
+            # Έλεγχος αν η ζώνη έμεινε ανέγγιχτη (Fresh) μέχρι το retest
+            between = df.iloc[i + 2 : -3]
+            if not between.empty and between["Low"].min() <= zone_top:
+                continue
+
+            # Έλεγχος Retest & Fakeout (σκούπισμα χαμηλού)
+            touched_zone = prev["Low"] <= zone_top and prev["Low"] >= (zone_bottom - 1.5)
+            
+            # Κριτήριο 3: Bullish Engulfing ή Hammer επιβεβαίωση
+            is_bullish_engulfing = (
+                current["Close"] > current["Open"] and
+                current["Close"] > prev["High"] and
+                current["body"] > prev["body"]
+            )
+            lower_wick = min(current["Open"], current["Close"]) - current["Low"]
+            is_hammer = lower_wick > (current["body"] * 2.0) and current["Close"] >= current["Open"]
+
+            if touched_zone and (is_bullish_engulfing or is_hammer):
+                entry = round(current["Close"], 2)
+                sl = round(min(zone_bottom, prev["Low"], current["Low"]) - 1.0, 2)
+                sl_pips = round((entry - sl) * 10, 1)
+
+                if MIN_SL_PIPS <= sl_pips <= MAX_SL_PIPS:
+                    tp1 = round(entry + (entry - sl), 2)       # 1:1 RR (Close 50% + BE)
+                    tp2 = round(entry + 2 * (entry - sl), 2)   # 1:2 RR (Full Target)
+                    return {
+                        "direction": "BUY 🟢",
+                        "zone_type": "Fresh Demand Zone + Liquidity Sweep",
+                        "confirmation": "Bullish Engulfing" if is_bullish_engulfing else "Hammer Rejection",
+                        "zone": f"{zone_bottom:.2f} - {zone_top:.2f}",
+                        "entry": entry,
+                        "sl": sl,
+                        "sl_pips": sl_pips,
+                        "tp1": tp1,
+                        "tp2": tp2
+                    }
+
+        # --- BEARISH SUPPLY ZONE (SELL) ---
+        elif impulse["Close"] < impulse["Open"]:
+            zone_bottom = min(indecision["Open"], indecision["Close"])
+            zone_top = indecision["High"]
+
+            # Έλεγχος αν η ζώνη έμεινε ανέγγιχτη (Fresh) μέχρι το retest
+            between = df.iloc[i + 2 : -3]
+            if not between.empty and between["High"].max() >= zone_bottom:
+                continue
+
+            # Έλεγχος Retest & Fakeout (σκούπισμα υψηλού)
+            touched_zone = prev["High"] >= zone_bottom and prev["High"] <= (zone_top + 1.5)
+
+            # Κριτήριο 3: Bearish Engulfing ή Shooting Star επιβεβαίωση
+            is_bearish_engulfing = (
+                current["Close"] < current["Open"] and
+                current["Close"] < prev["Low"] and
+                current["body"] > prev["body"]
+            )
+            upper_wick = current["High"] - max(current["Open"], current["Close"])
+            is_shooting_star = upper_wick > (current["body"] * 2.0) and current["Close"] <= current["Open"]
+
+            if touched_zone and (is_bearish_engulfing or is_shooting_star):
+                entry = round(current["Close"], 2)
+                sl = round(max(zone_top, prev["High"], current["High"]) + 1.0, 2)
+                sl_pips = round((sl - entry) * 10, 1)
+
+                if MIN_SL_PIPS <= sl_pips <= MAX_SL_PIPS:
+                    tp1 = round(entry - (sl - entry), 2)       # 1:1 RR (Close 50% + BE)
+                    tp2 = round(entry - 2 * (sl - entry), 2)   # 1:2 RR (Full Target)
+                    return {
+                        "direction": "SELL 🔴",
+                        "zone_type": "Fresh Supply Zone + Liquidity Sweep",
+                        "confirmation": "Bearish Engulfing" if is_bearish_engulfing else "Shooting Star Rejection",
+                        "zone": f"{zone_bottom:.2f} - {zone_top:.2f}",
+                        "entry": entry,
+                        "sl": sl,
+                        "sl_pips": sl_pips,
+                        "tp1": tp1,
+                        "tp2": tp2
+                    }
+
+    return None
+
+# ==========================================
+# 5. ΚΥΡΙΟΣ ΒΡΟΧΟΣ ΣΑΡΩΣΗΣ (BACKGROUND WORKER)
+# ==========================================
+def scanner_loop():
+    last_alert_key = None
+    news_warned = set()
+
+    while True:
         try:
-            scraper = cloudscraper.create_scraper()
-            te_url = "https://tradingeconomics.com/commodity/gold"
-            response = scraper.get(te_url, headers=headers, timeout=6)
-            soup = BeautifulSoup(response.content, 'html.parser')
-            price_tag = soup.find('td', id='market_last') or soup.find('span', id='market_last')
-            if price_tag:
-                price_str = price_tag.text.strip().replace(',', '')
-                p = round(float(price_str), 2)
-                market_data["xau_price"] = p
-                market_data["xau_high"] = round(p + 12.0, 2)
-                market_data["xau_low"] = round(p - 12.0, 2)
-                market_data["xau_open"] = p
-        except Exception as e:
-            print(f"Trading Economics Error: {e}")
-
-    return market_data
-
-def calculate_institutional_levels(market_data, bias="NEUTRAL"):
-    """
-    Υπολογίζει πραγματικά Intraday Pivot Points & Volatility-Adjusted Targets
-    από τα High/Low/Close της συνεδρίασης.
-    """
-    price = market_data["xau_price"]
-    high = market_data["xau_high"]
-    low = market_data["xau_low"]
-    
-    # Προστασία σε περίπτωση πολύ μικρού intraday range (π.χ. Asian open)
-    daily_range = high - low
-    if daily_range < 10.0:
-        high = price + 12.0
-        low = price - 12.0
-        daily_range = 24.0
-
-    pivot = (high + low + price) / 3
-    r1 = (2 * pivot) - low
-    r2 = pivot + daily_range
-    r3 = high + 2 * (pivot - low)
-    
-    s1 = (2 * pivot) - high
-    s2 = pivot - daily_range
-    s3 = low - 2 * (high - pivot)
-
-    if bias == "BULLISH":
-        entry_zone = f"${round(price - 2.5, 2)} - ${round(price + 1.5, 2)}"
-        tps = [round(r1, 2), round(r2, 2), round(r3, 2)]
-        sl = round(s1 - (daily_range * 0.15), 2)
-    elif bias == "BEARISH":
-        entry_zone = f"${round(price - 1.5, 2)} - ${round(price + 2.5, 2)}"
-        tps = [round(s1, 2), round(s2, 2), round(s3, 2)]
-        sl = round(r1 + (daily_range * 0.15), 2)
-    else:
-        entry_zone = f"${round(s1, 2)} (Buy) / ${round(r1, 2)} (Sell)"
-        tps = [round(pivot, 2), round(r1, 2), round(s1, 2)]
-        sl = round(s2, 2)
-
-    return {
-        "price": price,
-        "pivot": round(pivot, 2),
-        "r": [round(r1, 2), round(r2, 2), round(r3, 2)],
-        "s": [round(s1, 2), round(s2, 2), round(s3, 2)],
-        "entry_zone": entry_zone,
-        "tps": tps,
-        "sl": sl
-    }
-
-# ==========================================
-# 3. DEEP FOREX FACTORY SCRAPER
-# ==========================================
-def get_forex_factory_deep_calendar():
-    """
-    Συλλέγει ΟΛΑ τα σημερινά γεγονότα (High, Medium & Low Impact) από το Forex Factory
-    ώστε το AI να έχει πλήρη μακροοικονομική εικόνα της ημέρας.
-    """
-    scraper = cloudscraper.create_scraper()
-    calendar_url = "https://www.forexfactory.com/calendar"
-    headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-    
-    events = []
-    try:
-        response = scraper.get(calendar_url, headers=headers, timeout=10)
-        soup = BeautifulSoup(response.content, 'html.parser')
-        rows = soup.find_all('tr', class_='calendar__row')
-        
-        for row in rows:
-            currency = row.find('td', class_='calendar__currency')
-            event_name = row.find('td', class_='calendar__event')
-            impact_tag = row.find('span', class_='calendar__impact-icon')
-            actual = row.find('td', class_='calendar__actual')
-            forecast = row.find('td', class_='calendar__forecast')
-            previous = row.find('td', class_='calendar__previous')
-            
-            curr_str = currency.text.strip() if currency else ''
-            
-            if curr_str in GOLD_RELEVANT_CURRENCIES:
-                impact_class = str(impact_tag['class']).lower() if impact_tag else ''
-                if 'high' in impact_class or 'red' in impact_class:
-                    impact_lvl = 'HIGH'
-                elif 'medium' in impact_class or 'orange' in impact_class:
-                    impact_lvl = 'MEDIUM'
+            in_session, session_name = is_valid_session()
+            if in_session:
+                is_news, news_title, mins_to_news = check_high_impact_usd_news()
+                
+                if is_news:
+                    if news_title not in news_warned:
+                        send_telegram_message(
+                            f"⚠️ <b>FTMO NEWS SHIELD (COMPRESSION ALERT)</b>\n"
+                            f"📰 Είδηση: <b>{news_title}</b> (σε {mins_to_news} λεπτά)\n"
+                            f"🛑 Απαγορεύονται οι είσοδοι για 15 λεπτά πριν/μετά."
+                        )
+                        news_warned.add(news_title)
                 else:
-                    impact_lvl = 'LOW'
+                    df = get_gold_data()
+                    setup = detect_a_plus_setup(df)
+                    
+                    if setup:
+                        alert_key = f"{setup['direction']}_{setup['zone']}_{datetime.now(ATHENS_TZ).strftime('%Y-%m-%d')}"
+                        if alert_key != last_alert_key:
+                            lots, risk_usd, risk_pct = calculate_lot_size(CURRENT_BALANCE, setup["sl_pips"])
+                            msg = (
+                                f"🏆 <b>XAUUSD A+ SETUP DETECTED</b>\n"
+                                f"━━━━━━━━━━━━━━━━━━\n"
+                                f"📌 <b>Κατεύθυνση:</b> {setup['direction']}\n"
+                                f"🕒 <b>Session:</b> {session_name}\n"
+                                f"🧱 <b>Ζώνη S&D:</b> <code>{setup['zone']}</code>\n"
+                                f"🕯️ <b>Επιβεβαίωση:</b> {setup['confirmation']}\n\n"
+                                f"🎯 <b>Entry:</b> <code>{setup['entry']}</code>\n"
+                                f"🛑 <b>SL:</b> <code>{setup['sl']}</code> ({setup['sl_pips']} pips)\n"
+                                f"💰 <b>TP1 (1:1):</b> <code>{setup['tp1']}</code> <i>(Κλείσε 50% + SL Entry)</i>\n"
+                                f"🚀 <b>TP2 (1:2):</b> <code>{setup['tp2']}</code>\n\n"
+                                f"⚖️ <b>FTMO Risk Plan (${CURRENT_BALANCE:,.0f}):</b>\n"
+                                f"• Ρίσκο: <b>{risk_pct}% (${risk_usd})</b>\n"
+                                f"• Προτεινόμενο Lot: <b>{lots} lots</b>\n"
+                                f"━━━━━━━━━━━━━━━━━━"
+                            )
+                            send_telegram_message(msg)
+                            last_alert_key = alert_key
 
-                # Κρατάμε High/Medium για όλα τα νομίσματα, και Low μόνο για USD
-                if impact_lvl in ['HIGH', 'MEDIUM'] or curr_str == 'USD':
-                    actual_val = actual.text.strip() if actual else ''
-                    events.append({
-                        'currency': curr_str,
-                        'event': event_name.text.strip() if event_name else 'Economic Event',
-                        'impact': impact_lvl,
-                        'actual': actual_val if actual_val != '' else 'Pending',
-                        'forecast': forecast.text.strip() if forecast else '-',
-                        'previous': previous.text.strip() if previous else '-'
-                    })
-    except Exception as e:
-        print(f"Forex Factory Scraper Error: {e}")
-        
-    return events
+        except Exception as e:
+            print(f"Loop Error: {e}")
 
-# ==========================================
-# 4. DEEP FUNDAMENTAL AI ANALYST (GPT-4o)
-# ==========================================
-def run_deep_fundamental_analysis(news_list, market_data):
-    try:
-        client = OpenAI(api_key=OPENAI_API_KEY)
-        
-        prompt = f"""
-        Είσαι ένας Institutional Precious Metals & Macro Strategist (επίπεδο Goldman Sachs / Bridgewater) που αναλύει το XAUUSD.
-        
-        ΔΕΔΟΜΕΝΑ ΑΓΟΡΑΣ (LIVE):
-        - XAUUSD Spot Price: ${market_data['xau_price']} ({market_data['xau_change_pct']}%)
-        - US Dollar Index (DXY): {market_data['dxy_price']} ({market_data['dxy_change_pct']})
-        - US 10-Year Treasury Yield (US10Y): {market_data['us10y_yield']} ({market_data['us10y_change_pct']})
-        
-        ΗΜΕΡΟΛΟΓΙΟ FOREX FACTORY (ΣΗΜΕΡΑ):
-        {json.dumps(news_list, indent=2)}
-        
-        ΚΑΝΕ ΒΑΘΙΑ ΘΕΜΕΛΙΩΔΗ ΑΝΑΛΥΣΗ (DEEP FUNDAMENTAL ANALYSIS) ΣΤΑ ΕΛΛΗΝΙΚΑ:
-        1. Αξιολόγησε τη συσχέτιση XAUUSD με DXY & US10Y (π.χ. αν πέφτουν οι αποδόσεις ομολόγων ή αν υπάρχει divergence).
-        2. Ανάλυσε τα δεδομένα του Forex Factory: Πώς επηρεάζουν τον πληθωρισμό, την αγορά εργασίας και την επόμενη απόφαση επιτοκίων της Federal Reserve (Hawkish vs Dovish).
-        3. Εντόπισε τους βασικούς καταλύτες (Key Catalysts) και το σενάριο ακύρωσης (Invalidation).
-        
-        Επίστρεψε ΑΠΟΚΛΕΙΣΤΙΚΑ έγκυρο JSON object με τη δομή:
-        {{
-            "gold_bias": "BULLISH / BEARISH / NEUTRAL",
-            "conviction": "HIGH / MEDIUM / LOW",
-            "fed_policy_impact": "HAWKISH / DOVISH / NEUTRAL",
-            "intermarket_pulse": "Σύντομη ανάλυση DXY & US10Y (1 πρόταση)",
-            "deep_thesis": "Βαθιά θεμελιώδης ανάλυση 3-4 προτάσεων που εξηγεί το 'γιατί' πίσω από την κίνηση του Χρυσού.",
-            "key_catalysts": "Τα 1-2 σημαντικότερα νέα της ημέρας που καθορίζουν τη μεταβλητότητα.",
-            "invalidation_condition": "Τι θα ακυρώσει αυτό το σενάριο (π.χ. διάσπαση DXY πάνω από Χ ή Hawkish έκπληξη)."
-        }}
-        """
-        
-        response = client.chat.completions.create(
-            model="gpt-4o",
-            messages=[{"role": "user", "content": prompt}],
-            response_format={"type": "json_object"},
-            timeout=25
-        )
-        return json.loads(response.choices[0].message.content)
-    except Exception as e:
-        print(f"OpenAI Deep Analysis Error: {e}")
-        return {
-            "gold_bias": "NEUTRAL",
-            "conviction": "LOW",
-            "fed_policy_impact": "NEUTRAL",
-            "intermarket_pulse": f"DXY: {market_data['dxy_price']} | US10Y: {market_data['us10y_yield']}",
-            "deep_thesis": "Δεν κατέστη δυνατή η πλήρης AI ανάλυση λόγω προσωρινού σφάλματος σύνδεσης με το API (ελέγξτε το OpenAI Billing/Credits).",
-            "key_catalysts": "Αναμονή ανακοινώσεων USD στο Forex Factory.",
-            "invalidation_condition": "Υψηλή μεταβλητότητα κατά το άνοιγμα του NY Session."
-        }
+        time.sleep(60)  # Έλεγχος κάθε 1 λεπτό
 
 # ==========================================
-# 5. TELEGRAM COMMAND HANDLERS
+# 6. RENDER WEB SERVICE ENDPOINT
 # ==========================================
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    welcome_text = (
-        "🏛️ <b>XAUUSD INSTITUTIONAL FUNDAMENTAL ENGINE</b>\n\n"
-        "<b>Διαθέσιμες εντολές:</b>\n"
-        "• /bias - Deep Fundamental & Intermarket Analysis (DXY, US10Y, Fed, Forex Factory)\n"
-        "• /levels - Live TradingView Spot Price, Intraday Pivots & Trade Setup\n"
-        "• /news - Προβολή όλων των σημερινών γεγονότων του Forex Factory\n"
-        "• /help - Οδηγίες χρήσης"
-    )
-    await update.message.reply_text(welcome_text, parse_mode="HTML")
-
-async def news_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ <i>Ανάκτηση ημερολογίου Forex Factory...</i>", parse_mode="HTML")
-    loop = asyncio.get_event_loop()
-    events = await loop.run_in_executor(None, get_forex_factory_deep_calendar)
-    
-    if not events:
-        await update.message.reply_text("ℹ️ Δεν υπάρχουν προγραμματισμένα γεγονότα υψηλού/μεσαίου αντικτύπου σήμερα.")
-        return
-
-    lines = ["<b>📅 FOREX FACTORY CALENDAR (TODAY)</b>\n"]
-    for ev in events[:12]:
-        imp_icon = "🔴" if ev['impact'] == 'HIGH' else ("🟠" if ev['impact'] == 'MEDIUM' else "🟡")
-        lines.append(
-            f"{imp_icon} <b>[{ev['currency']}] {ev['event']}</b>\n"
-            f"   Actual: <code>{ev['actual']}</code> | Fcst: <code>{ev['forecast']}</code> | Prev: <code>{ev['previous']}</code>"
-        )
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML")
-
-async def bias_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🧠 <i>Εκτέλεση Deep Fundamental & Intermarket Analysis (DXY, US10Y, Forex Factory)...</i>", parse_mode="HTML")
-    loop = asyncio.get_event_loop()
-    
-    market_data = await loop.run_in_executor(None, get_intermarket_data)
-    events = await loop.run_in_executor(None, get_forex_factory_deep_calendar)
-    
-    if not events:
-        events = [{"currency": "USD", "event": "Fed Monetary Policy & Bond Yields", "impact": "HIGH", "actual": "Pending", "forecast": "-", "previous": "-"}]
-
-    analysis = await loop.run_in_executor(None, run_deep_fundamental_analysis, events[:10], market_data)
-    setup = await loop.run_in_executor(None, calculate_institutional_levels, market_data, analysis['gold_bias'])
-    
-    bias_emoji = "🟢 BULLISH" if analysis['gold_bias'] == "BULLISH" else ("🔴 BEARISH" if analysis['gold_bias'] == "BEARISH" else "⚪ NEUTRAL")
-    
-    msg = (
-        f"<b>🏛️ DEEP FUNDAMENTAL REPORT: XAUUSD</b>\n\n"
-        f"<b>Bias:</b> {bias_emoji} (Conviction: <b>{analysis.get('conviction', 'MEDIUM')}</b>)\n"
-        f"<b>Fed Stance:</b> {analysis.get('fed_policy_impact', 'NEUTRAL')}\n\n"
-        f"<b>🌐 INTERMARKET PULSE (LIVE)</b>\n"
-        f"• <b>XAUUSD:</b> ${market_data['xau_price']} ({market_data['xau_change_pct']}%)\n"
-        f"• <b>DXY:</b> {market_data['dxy_price']} ({market_data['dxy_change_pct']})\n"
-        f"• <b>US10Y:</b> {market_data['us10y_yield']} ({market_data['us10y_change_pct']})\n"
-        f"<i>{analysis.get('intermarket_pulse', '')}</i>\n\n"
-        f"<b>📖 DEEP FUNDAMENTAL THESIS</b>\n"
-        f"{analysis.get('deep_thesis', '')}\n\n"
-        f"<b>⚡ Key Catalysts:</b> {analysis.get('key_catalysts', '')}\n"
-        f"<b>⚠️ Invalidation:</b> {analysis.get('invalidation_condition', '')}\n\n"
-        f"<b>🎯 INSTITUTIONAL TRADE SETUP</b>\n"
-        f"• <b>Entry Zone:</b> {setup['entry_zone']}\n"
-        f"• <b>TP1:</b> ${setup['tps'][0]} | <b>TP2:</b> ${setup['tps'][1]} | <b>TP3:</b> ${setup['tps'][2]}\n"
-        f"• <b>Stop Loss:</b> ${setup['sl']}"
-    )
-    await update.message.reply_text(msg, parse_mode="HTML")
-
-async def levels_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("⏳ <i>Υπολογισμός Intraday Pivot Points από TradingView...</i>", parse_mode="HTML")
-    loop = asyncio.get_event_loop()
-    
-    market_data = await loop.run_in_executor(None, get_intermarket_data)
-    setup = await loop.run_in_executor(None, calculate_institutional_levels, market_data, "NEUTRAL")
-    
-    msg = (
-        f"<b>📍 LIVE TRADINGVIEW LEVELS (XAUUSD)</b>\n\n"
-        f"<b>💰 Spot Price:</b> ${setup['price']}\n"
-        f"<b>⚖️ Daily Pivot:</b> ${setup['pivot']}\n\n"
-        f"<b>🛡️ Resistances (Αντιστάσεις):</b>\n"
-        f"• R1: ${setup['r'][0]}\n"
-        f"• R2: ${setup['r'][1]}\n"
-        f"• R3: ${setup['r'][2]}\n\n"
-        f"<b>🧱 Supports (Στηρίξεις):</b>\n"
-        f"• S1: ${setup['s'][0]}\n"
-        f"• S2: ${setup['s'][1]}\n"
-        f"• S3: ${setup['s'][2]}"
-    )
-    await update.message.reply_text(msg, parse_mode="HTML")
-
-# ==========================================
-# 6. AUTOMATED REAL-TIME NEWS BREAKING ENGINE
-# ==========================================
-async def news_monitor_job(context: ContextTypes.DEFAULT_TYPE):
-    loop = asyncio.get_event_loop()
-    events = await loop.run_in_executor(None, get_forex_factory_deep_calendar)
-    
-    for ev in events:
-        if ev['actual'] != 'Pending' and ev['impact'] in ['HIGH', 'MEDIUM']:
-            event_id = f"{ev['event']}_{ev['actual']}"
-            if event_id not in processed_events:
-                market_data = await loop.run_in_executor(None, get_intermarket_data)
-                analysis = await loop.run_in_executor(None, run_deep_fundamental_analysis, [ev], market_data)
-                setup = await loop.run_in_executor(None, calculate_institutional_levels, market_data, analysis['gold_bias'])
-                
-                bias_emoji = "🟢 BULLISH" if analysis['gold_bias'] == "BULLISH" else ("🔴 BEARISH" if analysis['gold_bias'] == "BEARISH" else "⚪ NEUTRAL")
-                
-                message = f"""
-<b>🚨 BREAKING FOREX FACTORY RELEASE</b>
-
-<b>Είδηση:</b> [{ev['currency']}] {ev['event']} ({ev['impact']})
-<b>Actual:</b> <code>{ev['actual']}</code> | <b>Forecast:</b> <code>{ev['forecast']}</code> | <b>Prev:</b> <code>{ev['previous']}</code>
-
-<b>Bias:</b> {bias_emoji} (Conviction: {analysis.get('conviction', 'HIGH')})
-<b>Fed Impact:</b> {analysis.get('fed_policy_impact', 'NEUTRAL')}
-
-<b>📖 Deep Analysis:</b>
-{analysis.get('deep_thesis', '')}
-
-<b><u>LIVE SETUP (XAUUSD @ ${market_data['xau_price']})</u></b>
-• <b>Entry Zone:</b> {setup['entry_zone']}
-• <b>TP1:</b> ${setup['tps'][0]} | <b>TP2:</b> ${setup['tps'][1]}
-• <b>Stop Loss:</b> ${setup['sl']}
-"""
-                await context.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=message, parse_mode="HTML")
-                processed_events.add(event_id)
-
-# ==========================================
-# 7. MAIN STARTUP
-# ==========================================
-def main():
-    threading.Thread(target=run_flask, daemon=True).start()
-
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("bias", bias_command))
-    app.add_handler(CommandHandler("levels", levels_command))
-    app.add_handler(CommandHandler("news", news_command))
-    app.add_handler(CommandHandler("help", start_command))
-
-    app.job_queue.run_repeating(news_monitor_job, interval=60, first=5)
-
-    print("🚀 Institutional XAUUSD Deep Fundamental Engine Started!")
-    app.run_polling()
+@app.route("/")
+def health_check():
+    return "XAUUSD FTMO A+ Bot is running!", 200
 
 if __name__ == "__main__":
-    main()
+    t = threading.Thread(target=scanner_loop, daemon=True)
+    t.start()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
