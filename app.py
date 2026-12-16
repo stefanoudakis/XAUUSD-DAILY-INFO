@@ -8,13 +8,8 @@ import yfinance as yf
 import pandas as pd
 from flask import Flask
 
-# ==========================================
-# 1. ΡΥΘΜΙΣΕΙΣ & ENVIRONMENT VARIABLES
-# ==========================================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "ΒΑΛΕ_ΤΟ_TOKEN_ΣΟΥ")
-CHAT_ID = os.getenv("CHAT_ID", "ΒΑΛΕ_ΤΟ_CHAT_ID_ΣΟΥ")
-
-# FTMO Account State (Δυναμικό μέσω /balance)
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+CHAT_ID = os.getenv("CHAT_ID", "").strip()
 CURRENT_BALANCE = float(os.getenv("CURRENT_BALANCE", "97000.0"))
 TARGET_BREAKEVEN = 100000.0
 MAX_SL_PIPS = 50.0
@@ -25,11 +20,11 @@ FF_CALENDAR_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
 
 app = Flask(__name__)
 
-# ==========================================
-# 2. TELEGRAM HELPER
-# ==========================================
 def send_telegram_message(text, target_chat_id=None):
     cid = target_chat_id or CHAT_ID
+    if not TELEGRAM_TOKEN or not cid:
+        print("ERROR: Λείπει το TELEGRAM_TOKEN ή το CHAT_ID!")
+        return
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
         "chat_id": cid,
@@ -39,19 +34,14 @@ def send_telegram_message(text, target_chat_id=None):
     }
     try:
         r = requests.post(url, json=payload, timeout=10)
-        if not r.ok:
-            print(f"Telegram API Error: {r.text}")
+        print(f"Telegram send status: {r.status_code} - {r.text}")
     except Exception as e:
         print(f"Telegram Connection Error: {e}")
 
-# ==========================================
-# 3. FTMO NEWS & SESSION FILTERS
-# ==========================================
 def is_valid_session():
     now = datetime.now(ATHENS_TZ)
     if now.weekday() >= 5:
         return False, "Weekend (Κλειστή Αγορά)"
-    
     t = now.time()
     london_start = datetime.strptime("09:00", "%H:%M").time()
     london_end = datetime.strptime("11:30", "%H:%M").time()
@@ -69,7 +59,6 @@ def check_high_impact_usd_news():
         res = requests.get(FF_CALENDAR_URL, timeout=10)
         events = res.json()
         now_utc = datetime.now(pytz.utc)
-
         for event in events:
             if event.get("country") == "USD" and event.get("impact") == "High":
                 event_time = datetime.fromisoformat(event["date"]).astimezone(pytz.utc)
@@ -81,9 +70,6 @@ def check_high_impact_usd_news():
         print(f"News Fetch Error: {e}")
         return False, None, None
 
-# ==========================================
-# 4. ΔΕΔΟΜΕΝΑ ΧΡΥΣΟΥ & SNIPE ACADEMY LOGIC
-# ==========================================
 def get_gold_data():
     df = yf.download("GC=F", period="5d", interval="15m", progress=False)
     if df.empty:
@@ -119,11 +105,10 @@ def detect_a_plus_setup(df):
         if impulse["body"] < (impulse["avg_body"] * 1.8):
             continue
 
-        # --- BULLISH DEMAND ZONE (BUY) ---
+        # BULLISH DEMAND ZONE
         if impulse["Close"] > impulse["Open"]:
             zone_top = max(indecision["Open"], indecision["Close"])
             zone_bottom = indecision["Low"]
-
             between = df.iloc[i + 2 : -3]
             if not between.empty and between["Low"].min() <= zone_top:
                 continue
@@ -141,10 +126,7 @@ def detect_a_plus_setup(df):
                 entry = round(current["Close"], 2)
                 sl = round(min(zone_bottom, prev["Low"], current["Low"]) - 1.0, 2)
                 sl_pips = round((entry - sl) * 10, 1)
-
                 if MIN_SL_PIPS <= sl_pips <= MAX_SL_PIPS:
-                    tp1 = round(entry + (entry - sl), 2)
-                    tp2 = round(entry + 2 * (entry - sl), 2)
                     return {
                         "direction": "BUY 🟢",
                         "confirmation": "Bullish Engulfing" if is_bullish_engulfing else "Hammer Rejection",
@@ -152,15 +134,14 @@ def detect_a_plus_setup(df):
                         "entry": entry,
                         "sl": sl,
                         "sl_pips": sl_pips,
-                        "tp1": tp1,
-                        "tp2": tp2
+                        "tp1": round(entry + (entry - sl), 2),
+                        "tp2": round(entry + 2 * (entry - sl), 2)
                     }
 
-        # --- BEARISH SUPPLY ZONE (SELL) ---
+        # BEARISH SUPPLY ZONE
         elif impulse["Close"] < impulse["Open"]:
             zone_bottom = min(indecision["Open"], indecision["Close"])
             zone_top = indecision["High"]
-
             between = df.iloc[i + 2 : -3]
             if not between.empty and between["High"].max() >= zone_bottom:
                 continue
@@ -178,10 +159,7 @@ def detect_a_plus_setup(df):
                 entry = round(current["Close"], 2)
                 sl = round(max(zone_top, prev["High"], current["High"]) + 1.0, 2)
                 sl_pips = round((sl - entry) * 10, 1)
-
                 if MIN_SL_PIPS <= sl_pips <= MAX_SL_PIPS:
-                    tp1 = round(entry - (sl - entry), 2)
-                    tp2 = round(entry - 2 * (sl - entry), 2)
                     return {
                         "direction": "SELL 🔴",
                         "confirmation": "Bearish Engulfing" if is_bearish_engulfing else "Shooting Star Rejection",
@@ -189,22 +167,29 @@ def detect_a_plus_setup(df):
                         "entry": entry,
                         "sl": sl,
                         "sl_pips": sl_pips,
-                        "tp1": tp1,
-                        "tp2": tp2
+                        "tp1": round(entry - (sl - entry), 2),
+                        "tp2": round(entry - 2 * (sl - entry), 2)
                     }
-
     return None
 
-# ==========================================
-# 5. TELEGRAM COMMANDS LISTENER (/status, /balance)
-# ==========================================
 def command_listener():
     global CURRENT_BALANCE
+    # Καθαρισμός τυχόν παλιού webhook για να δουλέψει το polling
+    try:
+        requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/deleteWebhook", timeout=10)
+    except Exception:
+        pass
+
     offset = 0
     while True:
         try:
             url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
             res = requests.get(url, params={"offset": offset, "timeout": 20}, timeout=25).json()
+            if not res.get("ok"):
+                print(f"getUpdates error: {res}")
+                time.sleep(5)
+                continue
+
             for update in res.get("result", []):
                 offset = update["update_id"] + 1
                 msg = update.get("message", {})
@@ -220,7 +205,7 @@ def command_listener():
                         f"🟢 <b>Κατάσταση:</b> Ενεργό & Σκανάρει\n"
                         f"🕒 <b>Session:</b> {sess_name}\n"
                         f"💰 <b>Υπόλοιπο:</b> ${CURRENT_BALANCE:,.2f}\n"
-                        f"⚖️ <b>Ρίσκο/Trade:</b> {risk_pct}% (${risk_usd}) ➔ <b>~{lots} lots</b> (45 pips SL)\n"
+                        f"⚖️ <b>Ρίσκο/Trade:</b> {risk_pct}% (${risk_usd}) ➔ <b>~{lots} lots</b>\n"
                         f"━━━━━━━━━━━━━━━━━━\n"
                         f"<i>Εντολή: /balance 98500 για αλλαγή υπολοίπου</i>"
                     )
@@ -233,30 +218,25 @@ def command_listener():
                             CURRENT_BALANCE = float(parts[1])
                             lots, risk_usd, risk_pct = calculate_lot_size(CURRENT_BALANCE, 45.0)
                             send_telegram_message(
-                                f"✅ Το υπόλοιπο ενημερώθηκε σε <b>${CURRENT_BALANCE:,.2f}</b>\n"
-                                f"📊 Νέο Ρίσκο: <b>{risk_pct}% (${risk_usd})</b> | Lots (45p): <b>{lots}</b>",
+                                f"✅ Υπόλοιπο: <b>${CURRENT_BALANCE:,.2f}</b> | Νέο Ρίσκο: <b>{risk_pct}% (${risk_usd})</b>",
                                 cid
                             )
                         except ValueError:
-                            send_telegram_message("❌ Λάθος μορφή. Γράψε π.χ. <code>/balance 98500</code>", cid)
+                            send_telegram_message("❌ Γράψε π.χ. <code>/balance 98500</code>", cid)
         except Exception as e:
             print(f"Command Listener Error: {e}")
             time.sleep(5)
 
-# ==========================================
-# 6. ΚΥΡΙΟΣ ΒΡΟΧΟΣ ΣΑΡΩΣΗΣ
-# ==========================================
 def scanner_loop():
     last_alert_key = None
     news_warned = set()
 
-    # Αυτόματο μήνυμα επιβεβαίωσης εκκίνησης!
     in_sess, sess_name = is_valid_session()
     send_telegram_message(
         f"✅ <b>Το FTMO Gold A+ Bot ξεκίνησε!</b>\n"
-        f"🕒 Τρέχουσα φάση: <b>{sess_name}</b>\n"
+        f"🕒 Φάση: <b>{sess_name}</b>\n"
         f"💰 Balance: <b>${CURRENT_BALANCE:,.0f}</b> (Ρίσκο 0.5%)\n"
-        f"<i>Γράψε /status οποιαδήποτε στιγμή για έλεγχο.</i>"
+        f"<i>Γράψε /status για έλεγχο.</i>"
     )
 
     while True:
@@ -267,9 +247,9 @@ def scanner_loop():
                 if is_news:
                     if news_title not in news_warned:
                         send_telegram_message(
-                            f"⚠️ <b>FTMO NEWS SHIELD (COMPRESSION ALERT)</b>\n"
+                            f"⚠️ <b>FTMO NEWS SHIELD (COMPRESSION)</b>\n"
                             f"📰 Είδηση: <b>{news_title}</b> (σε {mins_to_news} λεπτά)\n"
-                            f"🛑 Απαγορεύονται οι είσοδοι για 15 λεπτά πριν/μετά."
+                            f"🛑 Εκτός αγοράς για ±15 λεπτά."
                         )
                         news_warned.add(news_title)
                 else:
@@ -292,28 +272,24 @@ def scanner_loop():
                                 f"🚀 <b>TP2 (1:2):</b> <code>{setup['tp2']}</code>\n\n"
                                 f"⚖️ <b>FTMO Risk Plan (${CURRENT_BALANCE:,.0f}):</b>\n"
                                 f"• Ρίσκο: <b>{risk_pct}% (${risk_usd})</b>\n"
-                                f"• Προτεινόμενο Lot: <b>{lots} lots</b>\n"
+                                f"• Lot: <b>{lots} lots</b>\n"
                                 f"━━━━━━━━━━━━━━━━━━"
                             )
                             send_telegram_message(msg)
                             last_alert_key = alert_key
         except Exception as e:
             print(f"Loop Error: {e}")
-
         time.sleep(60)
 
-# ==========================================
-# 7. ΕΚΚΙΝΗΣΗ THREADS (ΣΥΜΒΑΤΟ ΜΕ GUNICORN)
-# ==========================================
+def start_background_tasks():
+    threading.Thread(target=scanner_loop, daemon=True).start()
+    threading.Thread(target=command_listener, daemon=True).start()
+
 @app.route("/")
 def health_check():
     return "XAUUSD FTMO A+ Bot is running!", 200
 
-if not os.environ.get("BOT_STARTED"):
-    os.environ["BOT_STARTED"] = "1"
-    threading.Thread(target=scanner_loop, daemon=True).start()
-    threading.Thread(target=command_listener, daemon=True).start()
-
 if __name__ == "__main__":
+    start_background_tasks()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
